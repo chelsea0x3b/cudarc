@@ -121,6 +121,141 @@ pub fn compile_ptx_with_opts<S: AsRef<str>>(
     prog.compile(opts)
 }
 
+#[cfg(any(
+    feature = "cuda-12000",
+    feature = "cuda-12010",
+    feature = "cuda-12020",
+    feature = "cuda-12030",
+    feature = "cuda-12040",
+    feature = "cuda-12050",
+    feature = "cuda-12060",
+    feature = "cuda-12080",
+    feature = "cuda-12090",
+    feature = "cuda-13000",
+    feature = "cuda-13010",
+    feature = "cuda-13020",
+    feature = "cuda-13030",
+    feature = "cuda-13040"
+))]
+mod lto {
+    use super::*;
+
+    /// Calls [compile_ltoir_with_opts] with no options. `src` is the source string
+    /// of a `.cu` file.
+    ///
+    /// Example:
+    /// ```rust
+    /// # use cudarc::nvrtc::*;
+    /// let ltoir = compile_ltoir("extern \"C\" __global__ void kernel() { }").unwrap();
+    /// ```
+    pub fn compile_ltoir<S: AsRef<str>>(src: S) -> Result<Vec<u8>, CompileError> {
+        compile_ltoir_with_opts(src, Default::default())
+    }
+
+    /// Compiles `src` to LTO IR with the given `opts`. `src` is the source string of a `.cu` file.
+    ///
+    /// `-dlto` is added if it is not already in `opts.options`.
+    ///
+    /// Example:
+    /// ```rust
+    /// # use cudarc::nvrtc::*;
+    /// let opts = CompileOptions {
+    ///     ftz: Some(true),
+    ///     ..Default::default()
+    /// };
+    /// let ltoir = compile_ltoir_with_opts("extern \"C\" __global__ void kernel() { }", opts).unwrap();
+    /// ```
+    pub fn compile_ltoir_with_opts<S: AsRef<str>>(
+        src: S,
+        opts: CompileOptions,
+    ) -> Result<Vec<u8>, CompileError> {
+        Program::create(src, opts.name.as_deref())?.compile_ltoir(opts)
+    }
+
+    impl Program {
+        pub(crate) fn compile_ltoir(
+            self,
+            mut opts: CompileOptions,
+        ) -> Result<Vec<u8>, CompileError> {
+            opts.ensure_dlto();
+            self.compile_program(opts)?;
+            unsafe { result::get_ltoir(self.prog) }.map_err(CompileError::GetLtoIrError)
+        }
+    }
+
+    impl CompileOptions {
+        fn ensure_dlto(&mut self) {
+            let has_dlto = self
+                .options
+                .iter()
+                .any(|o| o.as_str() == "-dlto" || o.as_str() == "--dlink-time-opt");
+            if !has_dlto {
+                self.options.push(String::from("-dlto"));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_ensure_dlto_adds_flag_once() {
+            let mut opts = CompileOptions::default();
+            opts.ensure_dlto();
+            assert_eq!(&opts.options, &["-dlto"]);
+
+            opts.ensure_dlto();
+            assert_eq!(&opts.options, &["-dlto"]);
+        }
+
+        #[test]
+        fn test_ensure_dlto_respects_long_form() {
+            let mut opts = CompileOptions::default();
+            opts.options.push(String::from("--dlink-time-opt"));
+            opts.ensure_dlto();
+            assert_eq!(&opts.options, &["--dlink-time-opt"]);
+        }
+
+        #[test]
+        fn test_compile_ltoir() {
+            const SRC: &str =
+                "extern \"C\" __global__ void sin_kernel(float *out, const float *inp, int numel) {
+            int i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i < numel) {
+                out[i] = sin(inp[i]);
+            }
+        }";
+            let ltoir = compile_ltoir(SRC).unwrap();
+            assert!(!ltoir.is_empty());
+        }
+
+        #[test]
+        fn test_compile_ltoir_error() {
+            let err = compile_ltoir("extern \"C\" __global__ void kernel(").unwrap_err();
+            assert!(matches!(err, CompileError::CompileError { .. }));
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "cuda-12000",
+    feature = "cuda-12010",
+    feature = "cuda-12020",
+    feature = "cuda-12030",
+    feature = "cuda-12040",
+    feature = "cuda-12050",
+    feature = "cuda-12060",
+    feature = "cuda-12080",
+    feature = "cuda-12090",
+    feature = "cuda-13000",
+    feature = "cuda-13010",
+    feature = "cuda-13020",
+    feature = "cuda-13030",
+    feature = "cuda-13040"
+))]
+pub use lto::{compile_ltoir, compile_ltoir_with_opts};
+
 pub(crate) struct Program {
     prog: sys::nvrtcProgram,
 
@@ -146,6 +281,12 @@ impl Program {
     }
 
     pub(crate) fn compile(self, opts: CompileOptions) -> Result<Ptx, CompileError> {
+        self.compile_program(opts)?;
+        let image = unsafe { result::get_ptx(self.prog) }.map_err(CompileError::GetPtxError)?;
+        Ok(Ptx(PtxKind::Image(image)))
+    }
+
+    fn compile_program(&self, opts: CompileOptions) -> Result<(), CompileError> {
         let options = opts.build();
 
         unsafe { result::compile_program(self.prog, &options) }.map_err(|e| {
@@ -157,11 +298,7 @@ impl Program {
                 options,
                 log,
             }
-        })?;
-
-        let image = unsafe { result::get_ptx(self.prog) }.map_err(CompileError::GetPtxError)?;
-
-        Ok(Ptx(PtxKind::Image(image)))
+        })
     }
 }
 
@@ -192,6 +329,25 @@ pub enum CompileError {
 
     /// Error happened during [result::get_ptx()]
     GetPtxError(result::NvrtcError),
+
+    /// Error happened during [result::get_ltoir()]
+    #[cfg(any(
+        feature = "cuda-12000",
+        feature = "cuda-12010",
+        feature = "cuda-12020",
+        feature = "cuda-12030",
+        feature = "cuda-12040",
+        feature = "cuda-12050",
+        feature = "cuda-12060",
+        feature = "cuda-12080",
+        feature = "cuda-12090",
+        feature = "cuda-13000",
+        feature = "cuda-13010",
+        feature = "cuda-13020",
+        feature = "cuda-13030",
+        feature = "cuda-13040"
+    ))]
+    GetLtoIrError(result::NvrtcError),
 
     /// Error happened during [result::destroy_program()]
     DestroyError(result::NvrtcError),
