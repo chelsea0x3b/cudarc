@@ -121,6 +121,47 @@ pub unsafe fn get_ptx(prog: sys::nvrtcProgram) -> Result<Vec<c_char>, NvrtcError
     Ok(ptx_src)
 }
 
+/// Extract the LTO IR associated with `prog`. Call [compile_program()] with
+/// `-dlto` before this.
+///
+/// See [nvrtcGetLTOIR() docs](https://docs.nvidia.com/cuda/nvrtc/index.html#group__compilation_1gaf177b85a16bd879ba5d814e7afd5e2a0)
+/// and [nvrtcGetLTOIRSize() docs](https://docs.nvidia.com/cuda/nvrtc/index.html#group__compilation_1gac2343fbb195dec6a0c10de30e35f2371).
+///
+/// Returns an empty vector if `prog` was not compiled with `-dlto`.
+///
+/// # Safety
+///
+/// `prog` must be created from [create_program()] and not have been freed by [destroy_program()].
+#[cfg(any(
+    feature = "cuda-12000",
+    feature = "cuda-12010",
+    feature = "cuda-12020",
+    feature = "cuda-12030",
+    feature = "cuda-12040",
+    feature = "cuda-12050",
+    feature = "cuda-12060",
+    feature = "cuda-12080",
+    feature = "cuda-12090",
+    feature = "cuda-13000",
+    feature = "cuda-13010",
+    feature = "cuda-13020",
+    feature = "cuda-13030",
+    feature = "cuda-13040"
+))]
+#[allow(clippy::slow_vector_initialization)]
+pub unsafe fn get_ltoir(prog: sys::nvrtcProgram) -> Result<Vec<u8>, NvrtcError> {
+    let mut size: usize = 0;
+    sys::nvrtcGetLTOIRSize(prog, &mut size as *mut _).result()?;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut ltoir: Vec<u8> = Vec::with_capacity(size);
+    ltoir.resize(size, 0);
+    sys::nvrtcGetLTOIR(prog, ltoir.as_mut_ptr().cast()).result()?;
+    Ok(ltoir)
+}
+
 /// Extract log from a compiled program.
 ///
 /// See [nvrtcGetProgramLog() docs](https://docs.nvidia.com/cuda/nvrtc/index.html#group__compilation_1g74c550e5cab81efbd59e4f72579edbd1)
