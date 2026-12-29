@@ -1,7 +1,6 @@
 use std::boxed::Box;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::vec::Vec;
 
@@ -11,14 +10,14 @@ use super::{CudaStream, DeviceRepr, DriverError};
 
 /// Address-stable heap allocation holding a deep copy of a host-to-device
 /// memcpy source captured during CUDA stream capture.
-pub(crate) struct OwnedHostBuffer {
+struct OwnedHostBuffer {
     bytes: Box<[MaybeUninit<u8>]>,
 }
 
 impl OwnedHostBuffer {
     /// Deep-copy the raw byte representation of `src` into an owned,
     /// address-stable heap allocation.
-    pub(crate) fn copy_from_slice<T: DeviceRepr>(src: &[T]) -> Self {
+    fn copy_from_slice<T: DeviceRepr>(src: &[T]) -> Self {
         let byte_len = std::mem::size_of_val(src);
         let mut buf = Vec::<MaybeUninit<u8>>::with_capacity(byte_len);
         // SAFETY: `src` is a valid, readable slice spanning `byte_len` bytes,
@@ -40,77 +39,86 @@ impl OwnedHostBuffer {
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[MaybeUninit<u8>] {
+    fn as_slice(&self) -> &[MaybeUninit<u8>] {
         &self.bytes
     }
 }
 
-static ACTIVE_CAPTURES: AtomicUsize = AtomicUsize::new(0);
-static CAPTURED_HOST_SOURCES: OnceLock<Mutex<HashMap<usize, Vec<OwnedHostBuffer>>>> =
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CaptureKey {
+    cu_ctx: usize,
+    cu_stream: usize,
+}
+
+impl CaptureKey {
+    fn new(cu_ctx: sys::CUcontext, cu_stream: sys::CUstream) -> Self {
+        Self {
+            cu_ctx: cu_ctx as usize,
+            cu_stream: cu_stream as usize,
+        }
+    }
+
+    fn from_stream(stream: &CudaStream) -> Self {
+        Self::new(stream.ctx.cu_ctx, stream.cu_stream)
+    }
+}
+
+static CAPTURED_HOST_SOURCES: OnceLock<Mutex<HashMap<CaptureKey, Vec<OwnedHostBuffer>>>> =
     OnceLock::new();
 
-fn captured_host_sources() -> &'static Mutex<HashMap<usize, Vec<OwnedHostBuffer>>> {
+fn captured_host_sources() -> &'static Mutex<HashMap<CaptureKey, Vec<OwnedHostBuffer>>> {
     CAPTURED_HOST_SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn begin_capture_tracking(cu_stream: sys::CUstream) {
+pub(crate) fn clear_captured_host_sources(cu_ctx: sys::CUcontext, cu_stream: sys::CUstream) {
     let mut map = captured_host_sources()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let existed = map.insert(cu_stream as usize, Vec::new()).is_some();
-    if !existed {
-        ACTIVE_CAPTURES.fetch_add(1, Ordering::Release);
-    }
+    map.remove(&CaptureKey::new(cu_ctx, cu_stream));
 }
 
-fn take_captured_host_sources(cu_stream: sys::CUstream) -> Vec<OwnedHostBuffer> {
-    if ACTIVE_CAPTURES.load(Ordering::Acquire) == 0 || cu_stream.is_null() {
-        return Vec::new();
-    }
+/// Enqueues an asynchronous host-to-device memcpy on `stream`, serialized with
+/// stream capture transitions.
+///
+/// When `stream` is actively capturing, copies `src` into an owned,
+/// address-stable heap buffer and retains it in the capture registry until
+/// capture ends so the recorded graph node's host pointer remains valid across
+/// replays.
+///
+/// # Safety
+/// Caller must have bound `stream.ctx` to the current thread and ensured `dst`
+/// is a valid device pointer for at least `std::mem::size_of_val(src)` bytes
+/// synchronized with `stream`.
+pub(crate) unsafe fn memcpy_htod_async<T: DeviceRepr>(
+    stream: &CudaStream,
+    dst: sys::CUdeviceptr,
+    src: &[T],
+) -> Result<(), DriverError> {
     let mut map = captured_host_sources()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    match map.remove(&(cu_stream as usize)) {
-        Some(sources) => {
-            ACTIVE_CAPTURES.fetch_sub(1, Ordering::Release);
-            sources
+    let key = CaptureKey::from_stream(stream);
+    if let Some(sources) = map.get_mut(&key) {
+        match unsafe { result::stream::is_capturing(stream.cu_stream) } {
+            Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE) => {
+                if std::mem::size_of_val(src) == 0 {
+                    return Ok(());
+                }
+                let owned = OwnedHostBuffer::copy_from_slice(src);
+                // SAFETY: `owned` is backed by a heap-allocated `Box<[MaybeUninit<u8>]>`
+                // whose address remains stable when moved into capture tracking and then
+                // into `CudaGraph`, outliving `cu_graph_exec` and `cu_graph`. Retain it
+                // even if `memcpy_htod_async` returns an error (e.g., a prior async error).
+                let res =
+                    unsafe { result::memcpy_htod_async(dst, owned.as_slice(), stream.cu_stream) };
+                sources.push(owned);
+                return res;
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error),
         }
-        None => Vec::new(),
     }
-}
-
-pub(crate) fn clear_captured_host_sources(cu_stream: sys::CUstream) {
-    let _ = take_captured_host_sources(cu_stream);
-}
-
-pub(crate) fn is_capturing_stream(cu_stream: sys::CUstream) -> bool {
-    if ACTIVE_CAPTURES.load(Ordering::Acquire) == 0 || cu_stream.is_null() {
-        return false;
-    }
-    let tracked = {
-        let map = captured_host_sources()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.contains_key(&(cu_stream as usize))
-    };
-    if !tracked {
-        return false;
-    }
-    // SAFETY: Caller has bound the owning context to the current thread and
-    // `cu_stream` is a live non-null stream handle.
-    matches!(
-        unsafe { result::stream::is_capturing(cu_stream) },
-        Ok(sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE)
-    )
-}
-
-pub(crate) fn push_captured_host_source(cu_stream: sys::CUstream, buf: OwnedHostBuffer) {
-    let mut map = captured_host_sources()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(sources) = map.get_mut(&(cu_stream as usize)) {
-        sources.push(buf);
-    }
+    unsafe { result::memcpy_htod_async(dst, src, stream.cu_stream) }
 }
 
 /// Represents a replay-able Cuda Graph. Create with [CudaStream::begin_capture()] and [CudaStream::end_capture()].
@@ -163,8 +171,11 @@ impl CudaStream {
     /// See [cuda docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__STREAM.html#group__CUDA__STREAM_1g767167da0bbf07157dc20b6c258a2143)
     pub fn begin_capture(&self, mode: sys::CUstreamCaptureMode) -> Result<(), DriverError> {
         self.ctx.bind_to_thread()?;
+        let mut map = captured_host_sources()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe { result::stream::begin_capture(self.cu_stream, mode) }?;
-        begin_capture_tracking(self.cu_stream);
+        map.insert(CaptureKey::from_stream(self), Vec::new());
         Ok(())
     }
 
@@ -177,8 +188,16 @@ impl CudaStream {
         flags: sys::CUgraphInstantiate_flags,
     ) -> Result<Option<CudaGraph>, DriverError> {
         self.ctx.bind_to_thread()?;
-        let end_res = unsafe { result::stream::end_capture(self.cu_stream) };
-        let owned_host_sources = take_captured_host_sources(self.cu_stream);
+        let (end_res, owned_host_sources) = {
+            let mut map = captured_host_sources()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let end_res = unsafe { result::stream::end_capture(self.cu_stream) };
+            let owned_host_sources = map
+                .remove(&CaptureKey::from_stream(self))
+                .unwrap_or_default();
+            (end_res, owned_host_sources)
+        };
         let cu_graph = end_res?;
         if cu_graph.is_null() {
             return Ok(None);
@@ -367,6 +386,77 @@ mod tests {
             graph.launch().unwrap();
             assert_eq!(stream.clone_dtoh(&dst).unwrap(), expected);
         }
+
+        drop(graph);
+        stream.synchronize().unwrap();
+    }
+
+    #[test]
+    fn test_capture_key_distinguishes_contexts_for_special_streams() {
+        let ctx_a = 0x1000 as sys::CUcontext;
+        let ctx_b = 0x2000 as sys::CUcontext;
+        let legacy_default = std::ptr::null_mut();
+        let per_thread = 0x2 as sys::CUstream;
+
+        assert_ne!(
+            CaptureKey::new(ctx_a, legacy_default),
+            CaptureKey::new(ctx_b, legacy_default)
+        );
+        assert_ne!(
+            CaptureKey::new(ctx_a, per_thread),
+            CaptureKey::new(ctx_b, per_thread)
+        );
+
+        let key_a = CaptureKey::new(ctx_a, legacy_default);
+        let key_b = CaptureKey::new(ctx_b, legacy_default);
+        {
+            let mut map = captured_host_sources()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(key_a, std::vec![OwnedHostBuffer::copy_from_slice(&[1u32])]);
+            map.insert(key_b, std::vec![OwnedHostBuffer::copy_from_slice(&[2u32])]);
+        }
+
+        clear_captured_host_sources(ctx_a, legacy_default);
+        {
+            let map = captured_host_sources()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!map.contains_key(&key_a));
+            assert_eq!(map.get(&key_b).map(Vec::len), Some(1));
+        }
+        clear_captured_host_sources(ctx_b, legacy_default);
+    }
+
+    #[test]
+    fn test_graph_capture_borrowed_wrapper_drop_preserves_owned_sources() {
+        let ctx = CudaContext::new(0).unwrap();
+        // All accesses use one stream; avoid waits on events recorded outside capture.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().unwrap();
+
+        let expected: Vec<u32> = (0..64u32).map(|i| i ^ 0x1234_5678).collect();
+        let mut dst = stream.alloc_zeros::<u32>(expected.len()).unwrap();
+        stream.synchronize().unwrap();
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .unwrap();
+        {
+            let transient = expected.clone();
+            stream.memcpy_htod(&transient, &mut dst).unwrap();
+        }
+        // Dropping a borrowed wrapper for the same stream must not discard
+        // capture tracking for the active capture.
+        {
+            let borrowed = unsafe { ctx.wrap_borrowed_stream(stream.cu_stream()) };
+            drop(borrowed);
+        }
+        let graph = stream.end_capture(Flags(0)).unwrap().unwrap();
+        assert_eq!(graph.owned_host_memcpy_count(), 1);
+
+        graph.launch().unwrap();
+        assert_eq!(stream.clone_dtoh(&dst).unwrap(), expected);
 
         drop(graph);
         stream.synchronize().unwrap();
