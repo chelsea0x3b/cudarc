@@ -672,6 +672,7 @@ impl Drop for CudaStream {
             self.ctx.num_streams.fetch_sub(1, Ordering::Relaxed);
             self.ctx
                 .record_err(unsafe { result::stream::destroy(cu_stream) });
+            super::graph::clear_captured_host_sources(cu_stream);
         }
     }
 }
@@ -1701,7 +1702,21 @@ impl CudaStream {
         self.ctx.bind_to_thread()?;
         let (src, _record_src) = unsafe { src.stream_synced_slice(self) };
         let (dst, _record_dst) = dst.device_ptr_mut(self);
-        unsafe { result::memcpy_htod_async(dst, src, self.cu_stream) }
+        if super::graph::is_capturing_stream(self.cu_stream) {
+            let byte_len = std::mem::size_of_val(src);
+            if byte_len == 0 {
+                return Ok(());
+            }
+            let owned = super::graph::OwnedHostBuffer::copy_from_slice(src);
+            // SAFETY: `owned` is backed by a heap-allocated `Box<[MaybeUninit<u8>]>`
+            // whose address remains stable when moved into capture tracking and then
+            // into `CudaGraph`, outliving `cu_graph_exec` and `cu_graph`.
+            let res = unsafe { result::memcpy_htod_async(dst, owned.as_slice(), self.cu_stream) };
+            super::graph::push_captured_host_source(self.cu_stream, owned);
+            res
+        } else {
+            unsafe { result::memcpy_htod_async(dst, src, self.cu_stream) }
+        }
     }
 
     /// Copy a [`CudaSlice`]/[`CudaView`] to a new [`Vec<T>`].
