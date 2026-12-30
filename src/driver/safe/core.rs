@@ -672,6 +672,7 @@ impl Drop for CudaStream {
             self.ctx.num_streams.fetch_sub(1, Ordering::Relaxed);
             self.ctx
                 .record_err(unsafe { result::stream::destroy(cu_stream) });
+            super::graph::clear_captured_host_sources(self.ctx.cu_ctx, cu_stream);
         }
     }
 }
@@ -1701,7 +1702,7 @@ impl CudaStream {
         self.ctx.bind_to_thread()?;
         let (src, _record_src) = unsafe { src.stream_synced_slice(self) };
         let (dst, _record_dst) = dst.device_ptr_mut(self);
-        unsafe { result::memcpy_htod_async(dst, src, self.cu_stream) }
+        unsafe { super::graph::memcpy_htod_async(self, dst, src) }
     }
 
     /// Copy a [`CudaSlice`]/[`CudaView`] to a new [`Vec<T>`].
